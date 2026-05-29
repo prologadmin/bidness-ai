@@ -66,7 +66,7 @@
   }
 
   /** Safe fetch with timeout — R2: never throws to caller */
-  async function safeFetch(url, timeoutMs=9000) {
+  async function safeFetch(url, timeoutMs=5000) {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), timeoutMs);
     try {
@@ -183,31 +183,26 @@
                    {id:'ETH-USD',binance:'ETHUSDT',gecko:'ethereum'}];
 
   async function fetchYahoo(ticker) {
-    // Try multiple Yahoo endpoints — different ones get blocked at different times
-    const endpoints = [
-      px(`https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=1y`),
-      px(`https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=1y&cors=true`),
-      px(`https://query1.finance.yahoo.com/v7/finance/spark?symbols=${encodeURIComponent(ticker)}&range=1y&interval=1d`),
-    ];
-    for (const url of endpoints) {
-      try {
-        const data = await safeFetch(url, 8000);
-        const r = data?.chart?.result?.[0] || data?.spark?.result?.[0];
-        if (!r) continue;
-        const closes = (r.indicators?.quote?.[0]?.close || r.response?.[0]?.dataGranularity && [])
-          .filter(c => c != null);
-        const current = r.meta?.regularMarketPrice || r.response?.[0]?.previousClose || closes[closes.length-1];
-        if (closes.length && current) return { closes, current, source:'yahoo' };
-      } catch(e) { /* try next */ }
+    // Short timeout — if proxy is slow/blocked we want to fall to hardcoded prices quickly
+    const url = px(`https://query2.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=1d&range=1y`);
+    try {
+      const data = await safeFetch(url, 4000); // 4s max
+      const r = data?.chart?.result?.[0];
+      if (!r) throw new Error('No Yahoo data');
+      const closes = r.indicators.quote[0].close.filter(c=>c!=null);
+      const current = r.meta.regularMarketPrice || closes[closes.length-1];
+      if (!closes.length || !current) throw new Error('Empty Yahoo data');
+      return { closes, current, source:'yahoo' };
+    } catch(e) {
+      throw new Error(`Yahoo failed: ${e.message}`);
     }
-    throw new Error('Yahoo all endpoints failed');
   }
 
   async function fetchStooq(ticker) {
     const map = E.config?.stooq_ticker_map || {};
     const st = map[ticker] || (ticker.toLowerCase()+'.us'); // R18
     const url = px(`${STOOQ}/?s=${st}&i=d`);
-    const text = await safeFetchText(url, 10000);
+    const text = await safeFetchText(url, 4000); // 4s max
     const lines = text.trim().split('\n').slice(1);
     const closes = lines.map(l=>parseFloat(l.split(',')[4])).filter(v=>!isNaN(v)).slice(-252);
     if (!closes.length) throw new Error('No Stooq data');
@@ -238,7 +233,7 @@
   async function fetchBinance(symbol) {
     // Binance allows CORS natively — no proxy needed (R19)
     const url = `${BINANCE}?symbol=${symbol}&interval=1d&limit=252`;
-    const data = await safeFetch(url, 10000);
+    const data = await safeFetch(url, 4000);
     if (!Array.isArray(data)||!data.length) throw new Error('No Binance data');
     const closes = data.map(k=>parseFloat(k[4]));
     return { closes, current: closes[closes.length-1], source:'binance' };
@@ -247,46 +242,52 @@
   async function fetchGecko(coinId) {
     // CoinGecko allows CORS natively — R19 fallback
     const url = `${GECKO}/${coinId}/market_chart?vs_currency=usd&days=365&interval=daily`;
-    const data = await safeFetch(url, 10000);
+    const data = await safeFetch(url, 4000);
     if (!data?.prices?.length) throw new Error('No CoinGecko data');
     const closes = data.prices.map(p=>p[1]);
     return { closes, current: closes[closes.length-1], source:'coingecko' };
   }
 
   async function fetchPriceData(ticker) {
-    const crypto = CRYPTO.find(c=>c.id===ticker);
-    if (crypto) {
-      try { return await fetchBinance(crypto.binance); }
+    // R2: Race live APIs against 9s hard timeout — guarantees markets always load
+    const fallback = FALLBACK_PRICES[ticker];
+
+    const fetchLive = async () => {
+      const crypto = CRYPTO.find(c=>c.id===ticker);
+      if (crypto) {
+        try { return await fetchBinance(crypto.binance); }
+        catch(e) {
+          try { return await fetchGecko(crypto.gecko); }
+          catch(e2) { throw new Error('Crypto APIs failed'); }
+        }
+      }
+      // Equity: Yahoo → Stooq
+      try { return await fetchYahoo(ticker); }
       catch(e) {
-        console.warn(`[Engine] Binance failed ${ticker}:`, e.message);
-        try { return await fetchGecko(crypto.gecko); }
-        catch(e2) {
-          console.warn(`[Engine] CoinGecko failed ${ticker}:`, e2.message);
-          // R2: use fallback price so market still appears
-          if (FALLBACK_PRICES[ticker]) {
-            console.warn(`[Engine] R2: Using fallback price for ${ticker}`);
-            return { ...FALLBACK_PRICES[ticker] };
-          }
-          return null;
-        }
+        try { return await fetchStooq(ticker); }
+        catch(e2) { throw new Error('Equity APIs failed'); }
       }
-    }
-    // Equity: try Yahoo → Stooq → fallback
-    try { return await fetchYahoo(ticker); }
-    catch(e) {
-      console.warn(`[Engine] Yahoo failed ${ticker}:`, e.message);
-      try { return await fetchStooq(ticker); } // R18
-      catch(e2) {
-        console.warn(`[Engine] Stooq failed ${ticker}:`, e2.message);
-        // R2: use fallback price so market still appears
-        if (FALLBACK_PRICES[ticker]) {
-          console.warn(`[Engine] R2: Using fallback price for ${ticker}`);
-          return { ...FALLBACK_PRICES[ticker] };
-        }
-        return null;
+    };
+
+    // Hard 9s timeout — if APIs hang, use fallback immediately (R2)
+    const hardTimeout = new Promise(res =>
+      setTimeout(() => res(fallback ? { ...fallback, _timedOut: true } : null), 9000)
+    );
+
+    try {
+      const result = await Promise.race([fetchLive(), hardTimeout]);
+      if (result?._timedOut) {
+        console.warn(`[Engine] R2: Timeout — using fallback for ${ticker}`);
+        return { ...fallback };
       }
+      return result;
+    } catch(e) {
+      console.warn(`[Engine] R2: Live fetch failed ${ticker}: ${e.message}`);
+      if (fallback) { console.warn(`[Engine] R2: Using fallback price for ${ticker}`); return { ...fallback }; }
+      return null;
     }
   }
+
 
   /** GBM probability: P(price reaches target by month end) — R10 */
   function gbmProbability(current, target, closes) {
